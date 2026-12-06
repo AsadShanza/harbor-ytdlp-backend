@@ -1,4 +1,4 @@
 fastapi>=0.115.0,<1.0.0
 uvicorn[standard]>=0.32.0,<1.0.0
-yt-dlp>=2025.11.12
+yt-dlp[default]>=2025.11.12
 bgutil-ytdlp-pot-provider>=1.0.0

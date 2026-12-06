@@ -35,7 +35,9 @@ Platform check before deployment:
    - `YTDLP_API_KEY`: a long random secret (generate with `openssl rand -hex 32`)
    - `MAX_CONCURRENT_DOWNLOADS`: `1`
    - `MAX_FILESIZE_MB`: `350`
-   - *(Optional)* `YT_COOKIES_B64`: base64 of Netscape `cookies.txt` if Render's IP hits a bot check
+   - *(Cookieless datacenter IP fix)* `YT_PROXY`: optional residential/ISP proxy URL (`http://user:pass@host:port` or `socks5://...`) so YouTube traffic exits through a clean non-datacenter IP without exporting Google account cookies.
+   - *(Alternative)* `YT_COOKIES_B64`: base64-encoded Netscape `cookies.txt` from a **secondary/burner** Google account (`base64 -w0 cookies.txt` on Linux, or `base64 -i cookies.txt | tr -d '\n'` on macOS). Stored strictly in Render env vars, written only to an ephemeral `0600` temp file during the request, and deleted immediately afterward.
+   - *(Optional)* `YT_PLAYER_CLIENTS`: comma-separated client override (e.g. `mweb,tv,web_safari`)
 5. Deploy and note your permanent Render URL (e.g. `https://your-service.onrender.com`).
 
 ---

@@ -5,6 +5,8 @@ import os
 import re
 import shutil
 import tempfile
+import urllib.error
+import urllib.request
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote, urlparse
@@ -45,13 +47,15 @@ MIME_BY_EXT = {
     ".wav": "audio/wav",
 }
 
+FALLBACK_POT_CLIENTS = ["mweb", "tv", "web_safari", "ios_producer"]
+
 MAX_CONCURRENT = max(1, int(os.environ.get("MAX_CONCURRENT_DOWNLOADS", "1")))
 MAX_FILESIZE_MB = max(10, int(os.environ.get("MAX_FILESIZE_MB", "350")))
-POT_PROVIDER_URL = os.environ.get("POT_PROVIDER_URL", "http://127.0.0.1:4416").strip()
+POT_PROVIDER_URL = os.environ.get("POT_PROVIDER_URL", "http://127.0.0.1:4416").strip().rstrip("/")
 
 download_semaphore = asyncio.Semaphore(MAX_CONCURRENT)
 
-app = FastAPI(title="Harbor Work YouTube yt-dlp Backend", version="1.0.0")
+app = FastAPI(title="Harbor Work YouTube yt-dlp Backend", version="1.1.0")
 
 
 class DownloadRequest(BaseModel):
@@ -62,6 +66,40 @@ class DownloadRequest(BaseModel):
 
 class InfoRequest(BaseModel):
     url: str = Field(..., min_length=10, max_length=2048)
+
+
+class YtdlpDiagnosticLogger:
+    """Captures safe yt-dlp / PO Token diagnostics without logging secrets or cookies."""
+
+    def __init__(self) -> None:
+        self.pot_active = False
+        self.pot_errors: list[str] = []
+
+    def _sanitize(self, msg: str) -> str:
+        # Strip any accidental query tokens, cookies, or auth headers before printing
+        cleaned = re.sub(r"(?i)(cookie|authorization|bearer|sapisid|sid)=[^\s;]+", r"\1=[REDACTED]", msg)
+        return cleaned[:300]
+
+    def debug(self, msg: str) -> None:
+        lower = msg.lower()
+        if "bgutil" in lower or "[pot]" in lower or "po token" in lower:
+            self.pot_active = True
+            print(f"[ytdlp-diag] {self._sanitize(msg)}", flush=True)
+
+    def info(self, msg: str) -> None:
+        lower = msg.lower()
+        if "bgutil" in lower or "[pot]" in lower or "po token" in lower:
+            self.pot_active = True
+            print(f"[ytdlp-diag] {self._sanitize(msg)}", flush=True)
+
+    def warning(self, msg: str) -> None:
+        lower = msg.lower()
+        if "bgutil" in lower or "pot" in lower or "po token" in lower:
+            self.pot_errors.append(self._sanitize(msg))
+        print(f"[ytdlp-warn] {self._sanitize(msg)}", flush=True)
+
+    def error(self, msg: str) -> None:
+        print(f"[ytdlp-err] {self._sanitize(msg)}", flush=True)
 
 
 def verify_api_key(authorization: str | None = Header(default=None)) -> None:
@@ -114,14 +152,59 @@ def sanitize_filename(raw_title: str, ext: str) -> str:
     return f"{ascii_title[:120]}.{clean_ext}"
 
 
-def build_extractor_args() -> dict[str, list[str]]:
-    args: dict[str, list[str]] = {}
+def ping_pot_provider() -> dict[str, Any]:
+    if not POT_PROVIDER_URL:
+        return {"configured": False, "reachable": False}
+    ping_url = f"{POT_PROVIDER_URL}/ping"
+    try:
+        req = urllib.request.Request(ping_url, method="GET")
+        with urllib.request.urlopen(req, timeout=1.5) as resp:
+            return {
+                "configured": True,
+                "reachable": 200 <= resp.status < 300,
+            }
+    except (urllib.error.URLError, TimeoutError, ValueError, OSError):
+        return {"configured": True, "reachable": False}
+
+
+def get_configured_player_clients() -> list[str]:
+    raw = os.environ.get("YT_PLAYER_CLIENTS", "").strip()
+    if not raw:
+        return []
+    return [item.strip() for item in raw.split(",") if item.strip()]
+
+
+def build_extractor_args(
+    player_clients_override: list[str] | None = None,
+) -> dict[str, dict[str, list[str]]]:
+    """Build extractor_args matching yt-dlp Python API (dict[ie_key, dict[arg, list[str]]])."""
+    args: dict[str, dict[str, list[str]]] = {}
+    yt_args: dict[str, list[str]] = {}
+
     if POT_PROVIDER_URL:
-        args["youtubepot-bgutilhttp"] = [f"base_url={POT_PROVIDER_URL}"]
+        args["youtubepot-bgutilhttp"] = {
+            "base_url": [POT_PROVIDER_URL],
+        }
+        yt_args["fetch_pot"] = ["always"]
+
+    clients = (
+        player_clients_override
+        if player_clients_override is not None
+        else get_configured_player_clients()
+    )
+    if clients:
+        yt_args["player_client"] = clients
 
     manual_pot = os.environ.get("YT_PO_TOKEN", "").strip()
     if manual_pot:
-        yt_args = [f"po_token=web.gvs+{manual_pot}", "player_client=web,mweb"]
+        yt_args["po_token"] = [
+            f"web.gvs+{manual_pot}",
+            f"mweb.gvs+{manual_pot}",
+        ]
+        if "player_client" not in yt_args:
+            yt_args["player_client"] = ["mweb", "web"]
+
+    if yt_args:
         args["youtube"] = yt_args
 
     return args
@@ -131,43 +214,127 @@ def write_optional_cookies(temp_dir: str) -> str | None:
     cookies_b64 = os.environ.get("YT_COOKIES_B64", "").strip()
     if not cookies_b64:
         return None
+
+    if cookies_b64.lstrip().startswith(("# Netscape", "# HTTP Cookie")):
+        raise HTTPException(
+            status_code=500,
+            detail="YT_COOKIES_B64 must be base64-encoded cookies.txt, not raw cookie text.",
+        )
+
+    compact_b64 = re.sub(r"\s+", "", cookies_b64)
     try:
-        decoded = base64.b64decode(cookies_b64, validate=True)
+        decoded_bytes = base64.b64decode(compact_b64, validate=True)
     except Exception as exc:
         raise HTTPException(
             status_code=500,
             detail="YT_COOKIES_B64 on the server is not valid base64.",
         ) from exc
 
+    try:
+        decoded_text = decoded_bytes.decode("utf-8").replace("\r\n", "\n")
+    except UnicodeDecodeError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="YT_COOKIES_B64 decoded bytes are not valid UTF-8 Netscape cookies.",
+        ) from exc
+
+    has_netscape_header = any(
+        line.startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File"))
+        for line in decoded_text.splitlines()[:5]
+    )
+    has_cookie_rows = any(
+        line and not line.startswith("#") and line.count("\t") >= 6
+        for line in decoded_text.splitlines()
+    )
+    if not has_netscape_header and not has_cookie_rows:
+        raise HTTPException(
+            status_code=500,
+            detail="YT_COOKIES_B64 does not contain valid Netscape cookies.txt rows.",
+        )
+
     cookie_path = Path(temp_dir) / "cookies.txt"
-    cookie_path.write_bytes(decoded)
+    cookie_path.write_text(decoded_text, encoding="utf-8")
     os.chmod(cookie_path, 0o600)
     return str(cookie_path)
 
 
+def is_bot_check_error(msg: str) -> bool:
+    lower = msg.lower()
+    return (
+        "sign in to confirm" in lower
+        or "not a bot" in lower
+        or "login_required" in lower
+    )
+
+
+def get_optional_proxy() -> str | None:
+    raw = os.environ.get("YT_PROXY", "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlparse(raw)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=500,
+            detail="YT_PROXY on the server is not a valid URL.",
+        ) from exc
+    if parsed.scheme.lower() not in {"http", "https", "socks5", "socks5h"} or not parsed.hostname:
+        raise HTTPException(
+            status_code=500,
+            detail="YT_PROXY must use http, https, socks5, or socks5h scheme.",
+        )
+    return raw
+
+
+def clear_partial_downloads(temp_dir: str) -> None:
+    for entry in Path(temp_dir).iterdir():
+        if entry.is_file() and entry.name != "cookies.txt":
+            entry.unlink(missing_ok=True)
+
+
 def run_ytdlp_info(url: str, temp_dir: str) -> dict[str, Any]:
     cookie_file = write_optional_cookies(temp_dir)
-    opts: dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "skip_download": True,
-        "js_runtimes": {"node": {}},
-        "extractor_args": build_extractor_args(),
-    }
-    if cookie_file:
-        opts["cookiefile"] = cookie_file
+    proxy_url = get_optional_proxy()
+    configured_clients = get_configured_player_clients()
+    attempts: list[list[str] | None] = [None]
+    if not configured_clients:
+        attempts.append(FALLBACK_POT_CLIENTS)
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    last_exc: Exception | None = None
+    for clients_override in attempts:
+        logger = YtdlpDiagnosticLogger()
+        opts: dict[str, Any] = {
+            "quiet": True,
+            "logger": logger,
+            "noplaylist": True,
+            "skip_download": True,
+            "js_runtimes": {"node": {}},
+            "remote_components": ["ejs:github"],
+            "extractor_args": build_extractor_args(clients_override),
+        }
+        if cookie_file:
+            opts["cookiefile"] = cookie_file
+        if proxy_url:
+            opts["proxy"] = proxy_url
 
-    return {
-        "id": info.get("id"),
-        "title": info.get("title"),
-        "uploader": info.get("uploader"),
-        "duration": info.get("duration"),
-        "thumbnail": info.get("thumbnail"),
-    }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+            return {
+                "id": info.get("id"),
+                "title": info.get("title"),
+                "uploader": info.get("uploader"),
+                "duration": info.get("duration"),
+                "thumbnail": info.get("thumbnail"),
+            }
+        except yt_dlp.utils.DownloadError as exc:
+            last_exc = exc
+            if is_bot_check_error(str(exc)) and clients_override is None and len(attempts) > 1:
+                continue
+            raise
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def run_ytdlp_download(
@@ -177,39 +344,60 @@ def run_ytdlp_download(
     temp_dir: str,
 ) -> tuple[Path, str, str]:
     cookie_file = write_optional_cookies(temp_dir)
+    proxy_url = get_optional_proxy()
     outtmpl = str(Path(temp_dir) / "%(id)s.%(ext)s")
+    configured_clients = get_configured_player_clients()
+    attempts: list[list[str] | None] = [None]
+    if not configured_clients:
+        attempts.append(FALLBACK_POT_CLIENTS)
 
-    opts: dict[str, Any] = {
-        "quiet": True,
-        "no_warnings": True,
-        "noplaylist": True,
-        "outtmpl": outtmpl,
-        "max_filesize": MAX_FILESIZE_MB * 1024 * 1024,
-        "concurrent_fragment_downloads": 1,
-        "retries": 3,
-        "fragment_retries": 3,
-        "js_runtimes": {"node": {}},
-        "extractor_args": build_extractor_args(),
-    }
+    info: dict[str, Any] | None = None
+    for clients_override in attempts:
+        clear_partial_downloads(temp_dir)
+        logger = YtdlpDiagnosticLogger()
+        opts: dict[str, Any] = {
+            "quiet": True,
+            "logger": logger,
+            "noplaylist": True,
+            "outtmpl": outtmpl,
+            "max_filesize": MAX_FILESIZE_MB * 1024 * 1024,
+            "concurrent_fragment_downloads": 1,
+            "retries": 3,
+            "fragment_retries": 3,
+            "js_runtimes": {"node": {}},
+            "remote_components": ["ejs:github"],
+            "extractor_args": build_extractor_args(clients_override),
+        }
 
-    if cookie_file:
-        opts["cookiefile"] = cookie_file
+        if cookie_file:
+            opts["cookiefile"] = cookie_file
+        if proxy_url:
+            opts["proxy"] = proxy_url
 
-    if mode == "audio":
-        opts["format"] = "bestaudio/best"
-        opts["postprocessors"] = [
-            {
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "192",
-            }
-        ]
-    else:
-        opts["format"] = QUALITY_FORMATS.get(quality, QUALITY_FORMATS["720"])
-        opts["merge_output_format"] = "mp4"
+        if mode == "audio":
+            opts["format"] = "bestaudio/best"
+            opts["postprocessors"] = [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ]
+        else:
+            opts["format"] = QUALITY_FORMATS.get(quality, QUALITY_FORMATS["720"])
+            opts["merge_output_format"] = "mp4"
 
-    with yt_dlp.YoutubeDL(opts) as ydl:
-        info = ydl.extract_info(url, download=True)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+            break
+        except yt_dlp.utils.DownloadError as exc:
+            if is_bot_check_error(str(exc)) and clients_override is None and len(attempts) > 1:
+                continue
+            raise
+
+    if info is None:
+        raise RuntimeError("yt-dlp failed to extract video info.")
 
     media_files = [
         p
@@ -239,12 +427,20 @@ def cleanup_dir(path: str) -> None:
 
 
 @app.get("/health")
-def health() -> dict[str, Any]:
+async def health() -> dict[str, Any]:
+    pot_status = await asyncio.to_thread(ping_pot_provider)
+    cookies_configured = bool(os.environ.get("YT_COOKIES_B64", "").strip())
+    proxy_configured = bool(os.environ.get("YT_PROXY", "").strip())
+    manual_pot_configured = bool(os.environ.get("YT_PO_TOKEN", "").strip())
     return {
         "ok": True,
         "service": "harbor-work-ytdlp",
         "yt_dlp_version": yt_dlp.version.__version__,
-        "pot_provider_url": bool(POT_PROVIDER_URL),
+        "pot_provider_url": pot_status["configured"],
+        "pot_provider_reachable": pot_status["reachable"],
+        "cookies_configured": cookies_configured,
+        "proxy_configured": proxy_configured,
+        "manual_po_token_configured": manual_pot_configured,
         "max_concurrent": MAX_CONCURRENT,
         "max_filesize_mb": MAX_FILESIZE_MB,
     }
@@ -258,7 +454,20 @@ async def info(payload: InfoRequest) -> dict[str, Any]:
         async with download_semaphore:
             return await asyncio.to_thread(run_ytdlp_info, clean_url, temp_dir)
     except yt_dlp.utils.DownloadError as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        msg = str(exc)
+        if is_bot_check_error(msg):
+            pot_status = await asyncio.to_thread(ping_pot_provider)
+            cookies_configured = bool(os.environ.get("YT_COOKIES_B64", "").strip())
+            proxy_configured = bool(os.environ.get("YT_PROXY", "").strip())
+            raise HTTPException(
+                status_code=424,
+                detail=(
+                    "YouTube requested bot verification on this server IP "
+                    f"(bgutil_reachable={pot_status['reachable']}, proxy_configured={proxy_configured}, cookies_configured={cookies_configured}). "
+                    "Configure YT_PROXY (clean residential proxy, no cookies needed) or YT_COOKIES_B64 on Render."
+                ),
+            ) from exc
+        raise HTTPException(status_code=422, detail=msg) from exc
     finally:
         cleanup_dir(temp_dir)
 
@@ -279,12 +488,16 @@ async def download(payload: DownloadRequest) -> FileResponse:
     except yt_dlp.utils.DownloadError as exc:
         cleanup_dir(temp_dir)
         msg = str(exc)
-        if "Sign in to confirm" in msg or "not a bot" in msg:
+        if is_bot_check_error(msg):
+            pot_status = await asyncio.to_thread(ping_pot_provider)
+            cookies_configured = bool(os.environ.get("YT_COOKIES_B64", "").strip())
+            proxy_configured = bool(os.environ.get("YT_PROXY", "").strip())
             raise HTTPException(
                 status_code=424,
                 detail=(
-                    "YouTube requested bot verification on this server IP. "
-                    "Verify the PO Token provider or configure YT_COOKIES_B64."
+                    "YouTube requested bot verification on this server IP "
+                    f"(bgutil_reachable={pot_status['reachable']}, proxy_configured={proxy_configured}, cookies_configured={cookies_configured}). "
+                    "Configure YT_PROXY (clean residential proxy, no cookies needed) or YT_COOKIES_B64 on Render."
                 ),
             ) from exc
         raise HTTPException(status_code=422, detail=msg) from exc
